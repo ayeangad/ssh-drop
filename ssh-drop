@@ -11,6 +11,10 @@ those files to the server over the same ssh connection (an ssh control socket,
 so no second login) and pastes the server paths instead. A program on the
 server, such as an editor or a coding agent, then opens them as if they had been dropped there.
 
+Pasting works the same way: press Ctrl+V with an image (e.g. a screenshot) or
+copied files on your laptop's clipboard, and they are uploaded and their
+server paths pasted. With text on the clipboard, Ctrl+V passes through as usual.
+
 Nothing is needed on the server beyond sh, mkdir and cat. Everything else you
 type or paste passes through untouched. Non-interactive uses (a remote command
 without -t, output piped or redirected, -N, -T, ...) run plain ssh.
@@ -20,6 +24,7 @@ Stdlib only. Environment:
   SSH_DROP_BIN         the ssh binary (default: ssh)
   SSH_DROP_REMOTE_DIR  folder on the server, relative to $HOME (default sshed-file)
   SSH_DROP_MAX_MB      per-file size cap (default 50)
+  SSH_DROP_CLIPBOARD   auto | off (off = Ctrl+V always passes through)
 """
 from __future__ import annotations
 
@@ -51,6 +56,10 @@ MAX_PASTE = 1 << 20  # larger bracketed pastes are passed through unexamined
 # ssh options that take an argument (from ssh(1)); used to find the destination.
 SSH_ARG_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 
+# Ctrl+V as a plain control byte, or in the kitty keyboard protocol (CSI 118;5u),
+# which some programs turn on.
+CTRL_V = re.compile(rb"\x16|\x1b\[118;5(?::1)?u")
+
 
 # ------------------------------------------------------- which pastes to touch
 
@@ -73,17 +82,20 @@ def local_files(text: str) -> list[Path] | None:
         if t.startswith("file://"):
             t = urllib.parse.unquote(urllib.parse.urlparse(t).path)
         p = Path(t).expanduser()
-        if not p.is_absolute():
-            return None
-        if any(part.startswith(".") for part in p.parts):
-            return None  # never ship ~/.ssh/..., ~/.aws/... and the like
-        try:
-            if not p.is_file() or p.stat().st_size > MAX_BYTES:
-                return None
-        except OSError:
+        if not shippable(p):
             return None
         paths.append(p)
     return paths or None
+
+
+def shippable(p: Path) -> bool:
+    """An absolute path to a regular, non-hidden file within the size cap."""
+    if not p.is_absolute() or any(part.startswith(".") for part in p.parts):
+        return False  # never ship ~/.ssh/..., ~/.aws/... and the like
+    try:
+        return p.is_file() and p.stat().st_size <= MAX_BYTES
+    except OSError:
+        return False
 
 
 def rewrite(text: str, upload) -> str | None:
@@ -100,6 +112,96 @@ def rewrite(text: str, upload) -> str | None:
     return lead + " ".join(shlex.quote(r) for r in remote) + trail
 
 
+# ------------------------------------------------------------- the clipboard
+
+# Reads the macOS clipboard: copied files (Finder), else an image, saved as PNG.
+CLIP_JXA = r"""
+ObjC.import('AppKit');
+function run(argv) {
+  var pb = argv[1] ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
+  var urls = pb.readObjectsForClassesOptions($([$.NSURL]),
+      $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+  if (!urls.isNil() && urls.count > 0) {
+    var r = [];
+    for (var i = 0; i < urls.count; i++) r.push(ObjC.unwrap(urls.objectAtIndex(i).path));
+    return 'files\n' + r.join('\n');
+  }
+  var d = pb.dataForType($.NSPasteboardTypePNG);
+  if (d.isNil()) {
+    var t = pb.dataForType($.NSPasteboardTypeTIFF);
+    if (t.isNil()) return 'none';
+    d = $.NSBitmapImageRep.imageRepWithData(t)
+          .representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+  }
+  return d.writeToFileAtomically(argv[0], true) ? 'image\n' + argv[0] : 'none';
+}
+"""
+
+
+def read_clipboard(tmpdir: str) -> list[Path]:
+    """What the laptop clipboard holds as files: copied files, or an image
+    written to tmpdir as PNG. Empty for text or anything else."""
+    out = Path(tmpdir) / f"clipboard-{time.time_ns()}.png"
+    if sys.platform == "darwin":
+        board = os.environ.get("SSH_DROP_PASTEBOARD", "")  # a named pasteboard, for tests
+        try:
+            r = subprocess.run(["osascript", "-l", "JavaScript", "-e", CLIP_JXA, str(out), board],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        lines = r.stdout.decode("utf-8", "replace").splitlines()
+        if not lines:
+            return []
+        if lines[0] == "files":
+            return [Path(x) for x in lines[1:] if x]
+        return [out] if lines[0] == "image" and out.is_file() else []
+    for cmd in (["wl-paste", "--no-newline", "--type", "image/png"],
+                ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+        if shutil.which(cmd[0]):
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if r.returncode == 0 and r.stdout.startswith(b"\x89PNG"):
+                out.write_bytes(r.stdout)
+                return [out]
+    return []
+
+
+def clipboard_paste(upload, tmpdir: str, read=read_clipboard) -> str | None:
+    """Upload what's on the clipboard; the text to paste, or None if there's
+    nothing to upload (Ctrl+V then passes through)."""
+    files = read(tmpdir)
+    try:
+        ok = [p for p in files if shippable(p)]
+        if not ok or len(ok) != len(files):
+            return None
+        try:
+            return " ".join(shlex.quote(upload(p)) for p in ok) + " "
+        except Exception:  # noqa: BLE001
+            return None
+    finally:
+        for p in files:  # remove only the images we saved, never the user's files
+            if str(p).startswith(str(tmpdir) + os.sep):
+                p.unlink(missing_ok=True)
+
+
+class BracketedPasteMode:
+    """Tracks whether the program on the server asked for bracketed paste."""
+
+    MODE = re.compile(rb"\x1b\[\?([0-9;]*)([hl])")
+
+    def __init__(self):
+        self.on, self.tail = False, b""
+
+    def feed(self, data: bytes) -> None:
+        buf = self.tail + data
+        for m in self.MODE.finditer(buf):
+            if b"2004" in m.group(1).split(b";"):
+                self.on = m.group(2) == b"h"
+        self.tail = buf[-16:]
+
+
 class PasteFilter:
     """Finds pastes in terminal input and rewrites the ones that are file drops.
 
@@ -109,8 +211,10 @@ class PasteFilter:
     so a whole existing file path in one read is a paste.
     """
 
-    def __init__(self, convert):
+    def __init__(self, convert, clip=None, bracketed=lambda: False):
         self.convert = convert  # str -> str | None
+        self.clip = clip  # () -> str | None: the clipboard as text to paste
+        self.bracketed = bracketed  # () -> bool: does the server want paste markers
         self.buf = b""
         self.in_paste = False
         self.since = 0.0
@@ -126,8 +230,22 @@ class PasteFilter:
         new = self.convert(text)
         return raw if new is None else new.encode("utf-8")
 
+    def _keys(self, seg: bytes) -> bytes:
+        """Typed input: turn Ctrl+V into a paste of the clipboard, if it holds files."""
+        if self.clip is None or not CTRL_V.search(seg):
+            return seg
+
+        def paste(m):
+            text = self.clip()
+            if text is None:
+                return m.group(0)
+            b = text.encode("utf-8")
+            return PASTE_START + b + PASTE_END if self.bracketed() else b
+        return CTRL_V.sub(paste, seg)
+
     def feed(self, data: bytes) -> bytes:
-        if not self.buf and not self.in_paste and b"\x1b" not in data and len(data) > 1:
+        if (not self.buf and not self.in_paste and len(data) > 1
+                and b"\x1b" not in data and b"\x16" not in data):
             return self._conv(data)
         if not self.buf:
             self.since = time.monotonic()
@@ -142,10 +260,10 @@ class PasteFilter:
                         if self.buf.endswith(PASTE_START[:k]):
                             keep = k
                             break
-                    out += self.buf[: len(self.buf) - keep]
+                    out += self._keys(self.buf[: len(self.buf) - keep])
                     self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                out += self.buf[:i]
+                out += self._keys(self.buf[:i])
                 self.buf = self.buf[i + len(PASTE_START):]
                 self.in_paste = True
             j = self.buf.find(PASTE_END)
@@ -156,7 +274,14 @@ class PasteFilter:
             body = self.buf[:j]
             self.buf = self.buf[j + len(PASTE_END):]
             self.in_paste = False
-            out += PASTE_START + self._conv(body) + PASTE_END
+            if not body.strip() and self.clip is not None:
+                # An empty paste: some terminals send this for Cmd+V with only
+                # an image on the clipboard.
+                text = self.clip()
+                body = text.encode("utf-8") if text else body
+                out += PASTE_START + body + PASTE_END
+            else:
+                out += PASTE_START + self._conv(body) + PASTE_END
 
     def flush(self) -> bytes:
         """Give up waiting: hand over whatever is held, unchanged."""
@@ -263,7 +388,11 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="ssh-drop-", dir="/tmp")  # short path: socket names are capped
     control = os.path.join(tmp, "s")
     upload = Uploader(ssh, control, args[:d], args[d], remote_dir)
-    filt = PasteFilter(lambda text: rewrite(text, upload))
+    mode = BracketedPasteMode()
+    clip = None
+    if os.environ.get("SSH_DROP_CLIPBOARD", "auto") != "off":
+        clip = lambda: clipboard_paste(upload, tmp)  # noqa: E731
+    filt = PasteFilter(lambda text: rewrite(text, upload), clip, lambda: mode.on)
 
     saved = termios.tcgetattr(stdin_fd)
     pid, master = pty.fork()
@@ -291,6 +420,7 @@ def main() -> int:
                 if not data:
                     break
                 write_all(stdout_fd, data)
+                mode.feed(data)
             if stdin_fd in ready:
                 data = os.read(stdin_fd, 65536)
                 if not data:

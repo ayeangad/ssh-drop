@@ -1,6 +1,6 @@
 # ssh-drop
 
-Drag files from your laptop into a remote `ssh` session, in any terminal.
+Drag files, or paste screenshots, from your laptop into a remote `ssh` session, in any terminal.
 
 You're ssh'd into a server, working in a shell, an editor or an AI coding agent. You drag a screenshot onto the terminal window, and the file lands on the server, exactly as if you'd dropped it locally.
 
@@ -11,6 +11,7 @@ my-vm$ ls -l /home/you/sshed-file/drop-20261216-143012-4242-1.png
 -rw------- 1 you you 182044 Dec 16 14:30 /home/you/sshed-file/drop-20261216-143012-4242-1.png
 ```
 
+- **Paste from your clipboard too:** press Ctrl+V with a screenshot or copied files on your laptop's clipboard.
 - **Any terminal** that types a dropped file's path, which common terminals do (Ghostty, Terminal.app, iTerm2, kitty, WezTerm, Alacritty), inside tmux or not.
 - **Nothing to install on the server.** It needs only `sh`, `mkdir` and `cat`, which every Linux and macOS server has.
 - **No second login.** Files travel over the ssh connection you already have open.
@@ -18,7 +19,7 @@ my-vm$ ls -l /home/you/sshed-file/drop-20261216-143012-4242-1.png
 
 ## The problem
 
-When you drop a file onto a terminal, the terminal types the file's path, e.g. `/Users/you/Desktop/Screenshot.png`. That path exists on your laptop, but the program reading it is on the server, so it can't open the file. Pasting an image with Ctrl+V doesn't help either: the server reads its own clipboard, not yours.
+When you drop a file onto a terminal, the terminal types the file's path, e.g. `/Users/you/Desktop/Screenshot.png`. That path exists on your laptop, but the program reading it is on the server, so it can't open the file. Pasting an image doesn't work either: a program on the server that pastes images (e.g. on Ctrl+V) reads the server's clipboard, not yours.
 
 ## Install
 
@@ -61,6 +62,15 @@ On the server, start whatever you're working in (a shell, an editor, a coding ag
 
 You can drop several files at once.
 
+### Paste from the clipboard
+
+Copy a screenshot to your clipboard (on macOS, Ctrl+Shift+Cmd+4), or copy files in Finder, then press **Ctrl+V** in the ssh session. The image or files are uploaded to `~/sshed-file/` the same way, and their server paths are pasted.
+
+- An image on the clipboard is saved as a PNG. Copied files keep their contents and extension.
+- With **text** on the clipboard, Ctrl+V does nothing special: it reaches the server untouched, so it still works as a key in your editor and shell. Paste text with Cmd+V (or your terminal's paste key) as usual.
+- The clipboard is only read when you press Ctrl+V, never in the background.
+- On a Linux laptop, images are read with `wl-paste` (Wayland) or `xclip` (X11), whichever is installed. Copied files are macOS only.
+
 ## How it works
 
 ```
@@ -79,6 +89,7 @@ You can drop several files at once.
 2. It watches your input for pastes. Terminals mark pastes with *bracketed paste*. A whole path arriving at once, without those marks, also counts: keystrokes arrive one at a time.
 3. If a paste is **nothing but paths to existing local files**, it uploads each file through the control socket into `~/sshed-file/` on the server. Because the socket reuses your open connection, there's no password prompt and no second login.
 4. It pastes the server paths in place of the local ones. If an upload fails, the original paste goes through instead, so nothing is ever lost.
+5. When you press Ctrl+V, it reads your laptop's clipboard. If that holds an image or copied files, they're uploaded the same way and their server paths are pasted. Otherwise the Ctrl+V is sent on unchanged.
 
 It never touches anything else: ordinary text, keystrokes, and pastes that mix text and paths are all passed through unchanged.
 
@@ -102,18 +113,20 @@ To skip it once: `command ssh my-vm` or `SSH_DROP=off ssh my-vm`.
 | `SSH_DROP` | `auto` | `off` makes `ssh-drop` run plain `ssh` |
 | `SSH_DROP_REMOTE_DIR` | `sshed-file` | folder on the server, relative to your home folder there |
 | `SSH_DROP_MAX_MB` | `50` | larger files are left as a plain path |
+| `SSH_DROP_CLIPBOARD` | `auto` | `off` sends Ctrl+V straight through, without reading the clipboard |
 | `SSH_DROP_BIN` | `ssh` | the ssh binary to run |
 
 ## Security
 
-- **Your laptop decides what gets sent; the server can't ask for anything.** Uploads only happen when *you* paste or drop paths to local files.
+- **Your laptop decides what gets sent; the server can't ask for anything.** Uploads only happen when *you* drop or paste paths to local files, or press Ctrl+V with an image or files on your clipboard.
+- **The clipboard is read only on Ctrl+V**, and text on it is never sent anywhere by ssh-drop.
 - **Hidden files are never uploaded.** If any part of the path starts with a dot (e.g. `~/.ssh/id_ed25519`, `~/.aws/credentials`), the paste is left as plain text.
 - **Folders are never uploaded, and neither are files over `SSH_DROP_MAX_MB`.**
 - Files on the server get a generated name (`drop-<time>-<pid>-<n>.<ext>`). The original filename is never used, only its extension, and only if it's plain alphanumeric.
 - Uploaded files are created `0600` in a `0700` folder.
 - The control socket sits in a private (`0700`) temporary folder and is removed when the session ends.
 
-Remember that pasting a path to a regular local file uploads that file. That's the point, but keep it in mind before pasting paths to files that shouldn't leave your laptop. Use `command ssh` for those sessions.
+Remember that pasting a path to a regular local file, or pressing Ctrl+V with files copied, uploads those files. That's the point, but keep it in mind before pasting paths to files that shouldn't leave your laptop. Use `command ssh` for those sessions.
 
 ## Troubleshooting
 
@@ -122,6 +135,13 @@ Remember that pasting a path to a regular local file uploads that file. That's t
 - Did you start ssh with a remote command, e.g. `ssh my-vm tmux attach`? Add `-t` (`ssh -t my-vm tmux attach`), which you need for that anyway.
 - Is the file hidden, a folder, or over 50 MB? Those are left as paths on purpose.
 - Can the server write to `~/sshed-file`? Run `SSH_DROP=off ssh my-vm 'mkdir -p ~/sshed-file && echo ok'` to check.
+
+**Ctrl+V doesn't paste my screenshot.**
+- Is the image really on the clipboard? Screenshots saved to a file aren't; use the copy-to-clipboard shortcut (Ctrl+Shift+Cmd+4 on macOS), or drag the file instead.
+- Is `SSH_DROP_CLIPBOARD=off` set?
+- On Linux, install `wl-clipboard` or `xclip`.
+
+**Ctrl+V in vim on the server pasted a path.** In vim, Ctrl+V starts a block selection, but ssh-drop sees an image or files on your clipboard and pastes them instead. Copy some text first, or set `SSH_DROP_CLIPBOARD=off` for that session.
 
 **Pressing Escape feels slightly delayed.** A lone Escape is held for 50 ms in case it starts a paste marker, so this should be barely noticeable. If it bothers you, open an issue.
 
@@ -152,7 +172,7 @@ This removes `~/.local/bin/ssh-drop` and the alias lines. Files already uploaded
 python3 -m unittest discover -s tests -v
 ```
 
-The tests cover recognising paths (escaped, quoted, `file://`, several files), leaving other input alone, paste markers split at every byte, hidden and oversized files, failed uploads, ssh argument parsing, when to step aside, and a full end-to-end run through a pseudo-terminal with a stand-in `ssh`. CI runs them on macOS and Linux.
+The tests cover Ctrl+V clipboard pastes (images, copied files, text passing through, a real macOS pasteboard end to end), recognising paths (escaped, quoted, `file://`, several files), leaving other input alone, paste markers split at every byte, hidden and oversized files, failed uploads, ssh argument parsing, when to step aside, and a full end-to-end run through a pseudo-terminal with a stand-in `ssh`. CI runs them on macOS and Linux.
 
 ## License
 

@@ -30,6 +30,31 @@ sd = load("ssh_drop", "ssh-drop")
 S, E = sd.PASTE_START, sd.PASTE_END
 
 
+def tiny_png() -> bytes:
+    import struct
+    import zlib
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b""))
+
+
+def set_pasteboard(name: str, js: str) -> None:
+    """Fill a private named macOS pasteboard (never the user's clipboard)."""
+    import subprocess
+    subprocess.run(["osascript", "-l", "JavaScript", "-e",
+                    f"ObjC.import('AppKit'); var pb = $.NSPasteboard.pasteboardWithName('{name}');"
+                    f" pb.clearContents; {js}"], check=True, capture_output=True)
+
+
+def release_pasteboard(name: str) -> None:
+    import subprocess
+    subprocess.run(["osascript", "-l", "JavaScript", "-e",
+                    f"ObjC.import('AppKit'); $.NSPasteboard.pasteboardWithName('{name}').releaseGlobally"],
+                   capture_output=True)
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="sdtest"))
@@ -135,6 +160,126 @@ class Args(unittest.TestCase):
         self.assertFalse(sd.wants_proxy(["vm"], False, True))  # input piped
 
 
+class CtrlV(Files):
+    def make(self, result, bracketed=True):
+        self.calls = 0
+
+        def clip():
+            self.calls += 1
+            return result
+        return sd.PasteFilter(lambda t: None, clip, lambda: bracketed)
+
+    def test_ctrl_v_pastes_uploaded_clipboard(self):
+        f = self.make("/srv/drop-1.png ")
+        self.assertEqual(f.feed(b"\x16"), S + b"/srv/drop-1.png " + E)
+        self.assertEqual(f.feed(b"a\x16b"), b"a" + S + b"/srv/drop-1.png " + E + b"b")
+
+    def test_without_bracketed_paste_sends_plain_text(self):
+        f = self.make("/srv/drop-1.png ", bracketed=False)
+        self.assertEqual(f.feed(b"\x16"), b"/srv/drop-1.png ")
+
+    def test_kitty_keyboard_ctrl_v(self):
+        f = self.make("/srv/x.png ")
+        for key in (b"\x1b[118;5u", b"\x1b[118;5:1u"):
+            self.assertEqual(f.feed(key), S + b"/srv/x.png " + E)
+
+    def test_nothing_on_clipboard_passes_ctrl_v_through(self):
+        f = self.make(None)
+        self.assertEqual(f.feed(b"\x16"), b"\x16")
+        self.assertEqual(f.feed(b"\x1b[118;5u"), b"\x1b[118;5u")
+        self.assertEqual(self.calls, 2)
+
+    def test_clipboard_only_read_on_ctrl_v(self):
+        f = self.make("/srv/x.png ")
+        for chunk in [b"v", b"hello", S + b"text" + E, b"\x1b[A", str(self.b).encode()]:
+            f.feed(chunk)
+        self.assertEqual(self.calls, 0)
+
+    def test_empty_paste_reads_clipboard(self):
+        f = self.make("/srv/x.png ")
+        self.assertEqual(f.feed(S + E), S + b"/srv/x.png " + E)
+
+    def test_off_means_untouched(self):
+        f = sd.PasteFilter(lambda t: None)
+        self.assertEqual(f.feed(b"\x16"), b"\x16")
+
+
+class ClipboardPaste(Files):
+    def test_image_uploaded_and_temp_removed(self):
+        tmp = tempfile.mkdtemp(prefix="sdclip")
+        img = Path(tmp) / "clipboard-1.png"
+
+        def read(_):
+            img.write_bytes(b"png")
+            return [img]
+        got = sd.clipboard_paste(lambda p: "/srv/" + p.name, tmp, read)
+        self.assertEqual(got, "/srv/clipboard-1.png ")
+        self.assertFalse(img.exists())
+
+    def test_copied_files_kept(self):
+        tmp = tempfile.mkdtemp(prefix="sdclip")
+        got = sd.clipboard_paste(lambda p: "/srv/" + p.name.replace(" ", "_"), tmp,
+                                 lambda _: [self.a, self.b])
+        self.assertEqual(got, "/srv/Screen_Shot_1.png /srv/b.txt ")
+        self.assertTrue(self.a.exists() and self.b.exists())
+
+    def test_refusals(self):
+        hidden = self.dir / ".secret"
+        hidden.mkdir()
+        (hidden / "k").write_bytes(b"k")
+        for files in ([], [self.dir], [hidden / "k"], [self.b, hidden / "k"]):
+            self.assertIsNone(sd.clipboard_paste(lambda p: "/srv/x", "/nonexistent", lambda _: files))
+
+    def test_failed_upload(self):
+        def boom(_):
+            raise RuntimeError
+        self.assertIsNone(sd.clipboard_paste(boom, "/nonexistent", lambda _: [self.b]))
+
+
+class Mode(unittest.TestCase):
+    def test_tracks_bracketed_paste_across_reads(self):
+        m = sd.BracketedPasteMode()
+        self.assertFalse(m.on)
+        m.feed(b"hello\x1b[?20")
+        m.feed(b"04h world")
+        self.assertTrue(m.on)
+        m.feed(b"\x1b[?1004;2004l")
+        self.assertFalse(m.on)
+        m.feed(b"\x1b[?1049h")
+        self.assertFalse(m.on)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS pasteboard")
+class MacPasteboard(Files):
+    def setUp(self):
+        super().setUp()
+        self.board = f"ssh-drop-test-{os.getpid()}"
+        os.environ["SSH_DROP_PASTEBOARD"] = self.board
+        self.png = self.dir / "shot.png"
+        self.png.write_bytes(tiny_png())
+
+    def tearDown(self):
+        os.environ.pop("SSH_DROP_PASTEBOARD", None)
+        release_pasteboard(self.board)
+
+    def test_image(self):
+        set_pasteboard(self.board, f"pb.setDataForType($.NSData.dataWithContentsOfFile('{self.png}'),"
+                                   " $.NSPasteboardTypePNG)")
+        tmp = tempfile.mkdtemp(prefix="sdclip")
+        got = sd.read_clipboard(tmp)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_copied_files(self):
+        set_pasteboard(self.board, f"pb.writeObjects($([$.NSURL.fileURLWithPath('{self.png}'),"
+                                   f" $.NSURL.fileURLWithPath('{self.b}')]))")
+        self.assertEqual(sd.read_clipboard(tempfile.mkdtemp()), [self.png, self.b])
+
+    def test_text_is_not_a_file(self):
+        set_pasteboard(self.board, "pb.setStringForType('hello', $.NSPasteboardTypeString)")
+        self.assertEqual(sd.read_clipboard(tempfile.mkdtemp()), [])
+
+
 FAKE_SSH = textwrap.dedent("""\
     #!/usr/bin/env python3
     # Upload calls (-S) run their command with HOME=$FAKE_HOME; the session logs its input.
@@ -154,22 +299,23 @@ FAKE_SSH = textwrap.dedent("""\
 
 
 class EndToEnd(Files):
-    def test_drop_uploads_and_pastes_server_path(self):
+    def session(self, keys: bytes, env_extra=None) -> tuple[bytes, Path]:
+        """Run ssh-drop with a stand-in ssh, type `keys`, return what reached the server."""
         fake = self.dir / "fake-ssh"
         fake.write_text(FAKE_SSH)
         fake.chmod(0o755)
         home, log = self.dir / "remote-home", self.dir / "log"
         home.mkdir()
-        env = dict(os.environ, SSH_DROP_BIN=str(fake), FAKE_HOME=str(home), FAKE_LOG=str(log))
-
+        env = dict(os.environ, SSH_DROP_BIN=str(fake), FAKE_HOME=str(home), FAKE_LOG=str(log),
+                   **(env_extra or {}))
         pid, fd = pty.fork()
         if pid == 0:
             os.execve(sys.executable, [sys.executable, str(SCRIPT), "vm"], env)
         try:
             time.sleep(0.5)
-            os.write(fd, S + str(self.a).replace(" ", "\\ ").encode() + b" " + E)
+            os.write(fd, keys + b"END")
             deadline = time.time() + 10
-            while time.time() < deadline and not (log.exists() and E in log.read_bytes()):
+            while time.time() < deadline and not (log.exists() and log.read_bytes().endswith(b"END")):
                 time.sleep(0.1)
             os.write(fd, b"QUIT")
             while select.select([fd], [], [], 2)[0]:
@@ -180,15 +326,32 @@ class EndToEnd(Files):
                     break
         finally:
             os.waitpid(pid, 0)
+        return log.read_bytes()[:-3], home / "sshed-file"
 
-        got = log.read_bytes()
-        saved = list((home / "sshed-file").iterdir())
+    def test_drop_uploads_and_pastes_server_path(self):
+        got, saved_dir = self.session(S + str(self.a).replace(" ", "\\ ").encode() + b" " + E)
+        saved = list(saved_dir.iterdir())
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0].read_bytes(), b"png")
         self.assertEqual(saved[0].suffix, ".png")
         self.assertEqual(saved[0].stat().st_mode & 0o777, 0o600)
         self.assertEqual(got, S + str(saved[0]).encode() + b" " + E)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS pasteboard")
+    def test_ctrl_v_uploads_clipboard_image(self):
+        board = f"ssh-drop-test-e2e-{os.getpid()}"
+        png = self.dir / "shot.png"
+        png.write_bytes(tiny_png())
+        set_pasteboard(board, f"pb.setDataForType($.NSData.dataWithContentsOfFile('{png}'),"
+                              " $.NSPasteboardTypePNG)")
+        try:
+            got, saved_dir = self.session(b"\x16", {"SSH_DROP_PASTEBOARD": board})
+        finally:
+            release_pasteboard(board)
+        saved = list(saved_dir.iterdir())
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), png.read_bytes())
+        self.assertEqual(got, str(saved[0]).encode() + b" ")  # stand-in server never asked for paste marks
 
 if __name__ == "__main__":
     unittest.main()
