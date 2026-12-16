@@ -2,13 +2,13 @@
 
 Drag files from your laptop into a remote `ssh` session, in any terminal.
 
-You're ssh'd into a server, running something like [Claude Code](https://docs.claude.com/en/docs/claude-code). You drag a screenshot onto the terminal window, and it attaches on the server, exactly as it would locally.
+You're ssh'd into a server, working in a shell, an editor or an AI coding agent. You drag a screenshot onto the terminal window, and the file lands on the server, exactly as if you'd dropped it locally.
 
 ```
 $ ssh my-vm
-my-vm$ claude
-> [drag Screenshot.png onto the window]
-> [Image #1] what's wrong with this layout?
+my-vm$ ls -l [drag Screenshot.png onto the window]
+my-vm$ ls -l /home/you/sshed-file/drop-20261216-143012-4242-1.png
+-rw------- 1 you you 182044 Dec 16 14:30 /home/you/sshed-file/drop-20261216-143012-4242-1.png
 ```
 
 - **Any terminal** that types a dropped file's path, which common terminals do (Ghostty, Terminal.app, iTerm2, kitty, WezTerm, Alacritty), inside tmux or not.
@@ -53,7 +53,7 @@ If you'd rather not alias `ssh`, use `./install.sh --no-alias` and type `ssh-dro
 ssh my-vm          # connect as usual; every ssh option works
 ```
 
-On the server, start whatever you're working in (`claude`, a shell, an editor) and drag files onto the terminal window. The files are copied to `~/sshed-file/` on the server, and their server paths are pasted in place of the local ones:
+On the server, start whatever you're working in (a shell, an editor, a coding agent) and drag files onto the terminal window. The files are copied to `~/sshed-file/` on the server, and their server paths are pasted in place of the local ones:
 
 ```
 /home/you/sshed-file/drop-20261216-143012-4242-1.png
@@ -61,14 +61,12 @@ On the server, start whatever you're working in (`claude`, a shell, an editor) a
 
 You can drop several files at once.
 
-To try it without Claude Code, drop a file at the server's shell prompt and run `ls -l` on the path that appears.
-
 ## How it works
 
 ```
  Laptop                                                 Server
  ┌──────────────────────────────────────┐   ssh       ┌───────────────────────────┐
- │ terminal ──▶ ssh-drop ──▶ ssh ═══════╪═════════════╪══▶ your session (claude…) │
+ │ terminal ──▶ ssh-drop ──▶ ssh ═══════╪═════════════╪══▶ your session (shell…)   │
  │                 │                    │             │                           │
  │   paste is a local file path?        │             │                           │
  │                 └──▶ upload over the │  same       │                           │

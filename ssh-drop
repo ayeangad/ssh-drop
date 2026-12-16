@@ -9,7 +9,7 @@ inside a pty on your laptop and watches what you paste. When a paste is nothing
 but paths to existing local files (which is what a drop produces), it uploads
 those files to the server over the same ssh connection (an ssh control socket,
 so no second login) and pastes the server paths instead. A program on the
-server, such as Claude Code, then opens them as if they had been dropped there.
+server, such as an editor or a coding agent, then opens them as if they had been dropped there.
 
 Nothing is needed on the server beyond sh, mkdir and cat. Everything else you
 type or paste passes through untouched. Non-interactive uses (a remote command
