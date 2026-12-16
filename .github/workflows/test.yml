@@ -1,0 +1,29 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+      - name: install script
+        run: |
+          bash -n install.sh
+          export HOME=$(mktemp -d)
+          touch "$HOME/.bashrc"
+          ./install.sh
+          test -x "$HOME/.local/bin/ssh-drop"
+          grep -qx 'alias ssh=ssh-drop' "$HOME/.bashrc"
+          ./install.sh | grep -q 'already has'
+          test "$(grep -c 'alias ssh=ssh-drop' "$HOME/.bashrc")" = 1
+          ./install.sh --uninstall
+          test ! -e "$HOME/.local/bin/ssh-drop"
+          ! grep -q ssh-drop "$HOME/.bashrc"

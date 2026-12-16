@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""ssh-drop - drag files from your laptop into a remote ssh session, in any terminal.
+
+Use it in place of `ssh` (same arguments):  ssh-drop my-vm
+
+Drop a file onto a terminal that's ssh'd into a server and the terminal types
+the file's LOCAL path, which nothing on the server can open. ssh-drop runs ssh
+inside a pty on your laptop and watches what you paste. When a paste is nothing
+but paths to existing local files (which is what a drop produces), it uploads
+those files to the server over the same ssh connection (an ssh control socket,
+so no second login) and pastes the server paths instead. A program on the
+server, such as Claude Code, then opens them as if they had been dropped there.
+
+Nothing is needed on the server beyond sh, mkdir and cat. Everything else you
+type or paste passes through untouched. Non-interactive uses (a remote command
+without -t, output piped or redirected, -N, -T, ...) run plain ssh.
+
+Stdlib only. Environment:
+  SSH_DROP             auto | off (off = plain ssh)
+  SSH_DROP_BIN         the ssh binary (default: ssh)
+  SSH_DROP_REMOTE_DIR  folder on the server, relative to $HOME (default sshed-file)
+  SSH_DROP_MAX_MB      per-file size cap (default 50)
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import urllib.parse
+from pathlib import Path
+
+PASTE_START = b"\x1b[200~"
+PASTE_END = b"\x1b[201~"
+SAFE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+SAFE_DIR = re.compile(r"^[A-Za-z0-9._/-]+$")
+MAX_BYTES = int(float(os.environ.get("SSH_DROP_MAX_MB", "50")) * 1024 * 1024)
+MAX_PASTE = 1 << 20  # larger bracketed pastes are passed through unexamined
+
+# ssh options that take an argument (from ssh(1)); used to find the destination.
+SSH_ARG_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+# ------------------------------------------------------- which pastes to touch
+
+def local_files(text: str) -> list[Path] | None:
+    """The files a paste names, if it is nothing but paths to local files.
+
+    Accepts what terminals type on a drop: shell-escaped or quoted paths, or
+    file:// URIs, separated by spaces or newlines. Returns None (leave the
+    paste alone) for anything else, including hidden files and oversized ones.
+    """
+    s = text.strip()
+    if not s or len(s) > 64 * 1024:
+        return None
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        return None
+    paths = []
+    for t in tokens:
+        if t.startswith("file://"):
+            t = urllib.parse.unquote(urllib.parse.urlparse(t).path)
+        p = Path(t).expanduser()
+        if not p.is_absolute():
+            return None
+        if any(part.startswith(".") for part in p.parts):
+            return None  # never ship ~/.ssh/..., ~/.aws/... and the like
+        try:
+            if not p.is_file() or p.stat().st_size > MAX_BYTES:
+                return None
+        except OSError:
+            return None
+        paths.append(p)
+    return paths or None
+
+
+def rewrite(text: str, upload) -> str | None:
+    """New paste text with server paths, or None to keep the original."""
+    paths = local_files(text)
+    if not paths:
+        return None
+    try:
+        remote = [upload(p) for p in paths]
+    except Exception:  # noqa: BLE001 - a failed upload falls back to the plain paste
+        return None
+    lead = text[: len(text) - len(text.lstrip())]
+    trail = text[len(text.rstrip()):]
+    return lead + " ".join(shlex.quote(r) for r in remote) + trail
+
+
+class PasteFilter:
+    """Finds pastes in terminal input and rewrites the ones that are file drops.
+
+    Bracketed pastes (ESC[200~ ... ESC[201~) are collected across reads. A
+    read with no escape bytes at all is also checked as a whole, for programs
+    that haven't turned bracketed paste on: keystrokes arrive one at a time,
+    so a whole existing file path in one read is a paste.
+    """
+
+    def __init__(self, convert):
+        self.convert = convert  # str -> str | None
+        self.buf = b""
+        self.in_paste = False
+        self.since = 0.0
+
+    def pending(self) -> bool:
+        return bool(self.buf) or self.in_paste
+
+    def _conv(self, raw: bytes) -> bytes:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw
+        new = self.convert(text)
+        return raw if new is None else new.encode("utf-8")
+
+    def feed(self, data: bytes) -> bytes:
+        if not self.buf and not self.in_paste and b"\x1b" not in data and len(data) > 1:
+            return self._conv(data)
+        if not self.buf:
+            self.since = time.monotonic()
+        self.buf += data
+        out = b""
+        while True:
+            if not self.in_paste:
+                i = self.buf.find(PASTE_START)
+                if i < 0:
+                    keep = 0  # hold back a possible split ESC[200~ (flushed after 50 ms if it isn't one)
+                    for k in range(len(PASTE_START) - 1, 0, -1):
+                        if self.buf.endswith(PASTE_START[:k]):
+                            keep = k
+                            break
+                    out += self.buf[: len(self.buf) - keep]
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                out += self.buf[:i]
+                self.buf = self.buf[i + len(PASTE_START):]
+                self.in_paste = True
+            j = self.buf.find(PASTE_END)
+            if j < 0:
+                if len(self.buf) > MAX_PASTE:
+                    return out + self.flush()
+                return out
+            body = self.buf[:j]
+            self.buf = self.buf[j + len(PASTE_END):]
+            self.in_paste = False
+            out += PASTE_START + self._conv(body) + PASTE_END
+
+    def flush(self) -> bytes:
+        """Give up waiting: hand over whatever is held, unchanged."""
+        out = (PASTE_START if self.in_paste else b"") + self.buf
+        self.buf, self.in_paste = b"", False
+        return out
+
+
+# --------------------------------------------------------------- the uploads
+
+def parse_ssh_args(args: list[str]) -> tuple[int | None, set[str]]:
+    """Index of the destination in ssh's arguments, and the flag letters
+    given before it (option arguments excluded)."""
+    flags: set[str] = set()
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return (i + 1 if i + 1 < len(args) else None), flags
+        if a.startswith("-") and len(a) > 1:
+            # -p22 / -vvv / -o Foo=bar: an option letter that takes an argument
+            # consumes the rest of the word, or the next word.
+            for n, ch in enumerate(a[1:], 1):
+                flags.add(ch)
+                if ch in SSH_ARG_OPTS:
+                    if n == len(a) - 1:
+                        i += 1
+                    break
+            i += 1
+            continue
+        return i, flags
+    return None, flags
+
+
+# Flags that mean "no interactive session to drop files into".
+NON_INTERACTIVE = set("NTfWOGVQ")
+
+
+def wants_proxy(args: list[str], stdin_tty: bool, stdout_tty: bool) -> bool:
+    """Only interactive sessions are wrapped. Anything else (a piped or
+    redirected stream, a remote command without -t, port forwarding only, ...)
+    must reach ssh untouched: our pty would turn its \n into \r\n."""
+    d, flags = parse_ssh_args(args)
+    if d is None or not (stdin_tty and stdout_tty) or flags & NON_INTERACTIVE:
+        return False
+    has_command = len(args) > d + 1
+    return not has_command or "t" in flags
+
+
+class Uploader:
+    def __init__(self, ssh: str, control: str, pre_dest: list[str], dest: str, remote_dir: str):
+        self.base = [ssh, "-S", control, "-o", "ControlMaster=no", "-o", "BatchMode=yes",
+                     *pre_dest, dest]
+        self.remote_dir = remote_dir
+        self.n = 0
+
+    def __call__(self, path: Path) -> str:
+        self.n += 1
+        ext = path.suffix if SAFE_EXT.match(path.suffix) else ""
+        name = f"drop-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{self.n}{ext.lower()}"
+        script = (f'umask 077; d="$HOME/{self.remote_dir}"; mkdir -p "$d" && chmod 700 "$d" '
+                  f'&& cat > "$d/{name}" && echo "$d/{name}"')
+        with open(path, "rb") as f:
+            r = subprocess.run([*self.base, "sh -c " + shlex.quote(script)], stdin=f,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
+        lines = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        if r.returncode != 0 or not lines or not lines[-1].endswith(name):
+            raise RuntimeError("upload failed")
+        return lines[-1]
+
+
+# ----------------------------------------------------------------- pty proxy
+
+def copy_winsize(src_fd: int, dst_fd: int) -> None:
+    try:
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError:
+        pass
+
+
+def write_all(fd: int, data: bytes) -> None:
+    while data:
+        try:
+            n = os.write(fd, data)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EINTR):
+                select.select([], [fd], [])
+                continue
+            raise
+        data = data[n:]
+
+
+def main() -> int:
+    ssh = os.environ.get("SSH_DROP_BIN", "ssh")
+    args = sys.argv[1:]
+    stdin_fd, stdout_fd = sys.stdin.fileno(), sys.stdout.fileno()
+    remote_dir = os.environ.get("SSH_DROP_REMOTE_DIR", "sshed-file")
+    if (os.environ.get("SSH_DROP", "auto") == "off"
+            or not wants_proxy(args, os.isatty(stdin_fd), os.isatty(stdout_fd))
+            or not SAFE_DIR.match(remote_dir) or ".." in remote_dir.split("/")):
+        os.execvp(ssh, [ssh, *args])
+    d, _ = parse_ssh_args(args)
+
+    tmp = tempfile.mkdtemp(prefix="ssh-drop-", dir="/tmp")  # short path: socket names are capped
+    control = os.path.join(tmp, "s")
+    upload = Uploader(ssh, control, args[:d], args[d], remote_dir)
+    filt = PasteFilter(lambda text: rewrite(text, upload))
+
+    saved = termios.tcgetattr(stdin_fd)
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execvp(ssh, [ssh, "-o", "ControlMaster=yes", "-o", f"ControlPath={control}",
+                        "-o", "ControlPersist=no", *args])
+
+    tty.setraw(stdin_fd)
+    copy_winsize(stdin_fd, master)
+    signal.signal(signal.SIGWINCH, lambda *_: copy_winsize(stdin_fd, master))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _f: os.kill(pid, s))
+
+    try:
+        while True:
+            try:
+                ready, _, _ = select.select([stdin_fd, master], [], [], 0.05 if filt.pending() else None)
+            except InterruptedError:
+                continue
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                write_all(stdout_fd, data)
+            if stdin_fd in ready:
+                data = os.read(stdin_fd, 65536)
+                if not data:
+                    break
+                out = filt.feed(data)
+                if out:
+                    write_all(master, out)
+            elif filt.pending():
+                # A held partial ESC[200~ that never completed, or a paste whose end never came.
+                limit = 3.0 if filt.in_paste else 0.05
+                if time.monotonic() - filt.since > limit:
+                    write_all(master, filt.flush())
+    finally:
+        termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, saved)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8
+
+
+if __name__ == "__main__":
+    sys.exit(main())
